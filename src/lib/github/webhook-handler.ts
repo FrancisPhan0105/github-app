@@ -51,8 +51,14 @@ export async function handleGithubWebhook(params: {
     },
   });
 
-  if (params.event === "issues" && action === "labeled") {
-    return handleIssueLabeled(params.payload);
+  if (params.event === "issues") {
+    if (action === "labeled") {
+      return handleIssueLabeled(params.payload);
+    }
+
+    if (["edited", "closed", "reopened"].includes(action)) {
+      return handleIssueUpdated(params.payload);
+    }
   }
 
   if (params.event === "pull_request" && action === "closed") {
@@ -122,11 +128,13 @@ async function handleIssueLabeled(payload: GithubWebhookPayload) {
       amount: parsed.amount,
       currency: parsed.currency,
       status: "OPEN",
+      ...getIssueMetadata(payload.issue),
     },
     create: {
       repositoryId: repository.id,
       issueNumber: payload.issue.number,
       issueNodeId: payload.issue.node_id,
+      ...getIssueMetadata(payload.issue),
       labelName: parsed.raw,
       amount: parsed.amount,
       currency: parsed.currency,
@@ -154,6 +162,55 @@ async function handleIssueLabeled(payload: GithubWebhookPayload) {
   });
 
   return { bountyId: bounty.id };
+}
+
+async function handleIssueUpdated(payload: GithubWebhookPayload) {
+  const issue = payload.issue;
+  if (!issue?.number) {
+    return { ignored: true, reason: "Issue payload is missing a number" };
+  }
+
+  const repository = await upsertRepository(payload);
+  const updated = await prisma.bounty.updateMany({
+    where: {
+      repositoryId: repository.id,
+      issueNumber: issue.number,
+    },
+    data: getIssueMetadata(issue),
+  });
+
+  console.log("[github-webhook] issue metadata updated", {
+    repository: payload.repository?.full_name,
+    issueNumber: issue.number,
+    bountiesUpdated: updated.count,
+  });
+
+  return { updated: updated.count };
+}
+
+function getIssueMetadata(issue: GithubWebhookPayload) {
+  const body = typeof issue?.body === "string" ? issue.body : "";
+
+  return {
+    issueTitle: issue?.title ?? null,
+    issueUrl: issue?.html_url ?? null,
+    issueState: issue?.state ?? null,
+    issueBodyExcerpt: excerptMarkdown(body),
+    issueCreatedAt: issue?.created_at ? new Date(issue.created_at) : null,
+    issueUpdatedAt: issue?.updated_at ? new Date(issue.updated_at) : null,
+  };
+}
+
+function excerptMarkdown(value: string) {
+  const excerpt = value
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*]\([^)]+\)/g, " ")
+    .replace(/\[[^\]]*]\(([^)]+)\)/g, "$1")
+    .replace(/[#>*_`~-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return excerpt ? excerpt.slice(0, 280) : null;
 }
 
 async function handlePullRequestClosed(payload: GithubWebhookPayload) {
